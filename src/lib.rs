@@ -8,8 +8,9 @@
 //      tool calls and turn completions (via "sidecar_poll" action at ~100 ms).
 //
 // Actions:
-//   "pill_refresh" — re-push the pill UI (driven by host at 500 ms for 15 s)
-//   "sidecar_poll" — drain SSE stream and emit AIEvents (driven by host at 100 ms, always-on)
+//   "pill_refresh"  — re-push the pill UI (driven by host at 500 ms for 15 s)
+//   "sidecar_poll"  — drain SSE stream and emit AIEvents (driven by host at 100 ms, always-on)
+//   "shutdown"      — kill the opencode serve process (called by host on app quit)
 
 use chorograph_plugin_sdk_rust::prelude::*;
 use chorograph_plugin_sdk_rust::sse::sse_read_raw;
@@ -48,10 +49,22 @@ static mut SERVER_PORT: u16 = 0;
 /// Cached server URL string (empty until ready).
 static mut SERVER_URL: String = String::new();
 
+/// Whether a client has connected to the server (server.connected SSE received).
+static mut CLIENT_CONNECTED: bool = false;
+
 /// Handle for the GET /global/event SSE stream.
 static mut SSE_HANDLE: i32 = -1;
 /// Accumulation buffer for partial SSE data across sidecar_poll calls.
 static mut SSE_LINE_BUF: Vec<u8> = Vec::new();
+
+/// Deduplication map: file path -> POLL_TICK at which we last emitted a WRITE event.
+/// Prevents double-firing when both `message.part.updated` (write/edit completed)
+/// and `file.edited` fire for the same file within a short window.
+static mut WRITE_DEDUP: Option<HashMap<String, u32>> = None;
+/// Monotonic tick counter incremented on every sidecar_poll call (~100 ms each).
+static mut POLL_TICK: u32 = 0;
+/// Number of ticks within which a duplicate WRITE for the same path is suppressed (~500 ms).
+const WRITE_DEDUP_TICKS: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // WASM plugin entry points
@@ -79,6 +92,7 @@ pub fn init() {
 
     unsafe {
         SERVE_PROC_HANDLE = serve_child.handle();
+        WRITE_DEDUP = Some(HashMap::new());
     }
 
     // -----------------------------------------------------------------------
@@ -105,9 +119,9 @@ pub fn init() {
     start_sidecar(port);
 
     // -----------------------------------------------------------------------
-    // Step 4 — Push the pill UI with the server address
+    // Step 4 — Push the pill UI: waiting state (no client yet)
     // -----------------------------------------------------------------------
-    push_server_pill(&url);
+    push_pill_waiting(&url);
 }
 
 #[chorograph_plugin]
@@ -124,9 +138,20 @@ pub fn handle_action(action_id: String, _payload: serde_json::Value) {
         // the serve process finished starting up.
         "pill_refresh" => unsafe {
             if !SERVER_URL.is_empty() {
-                push_server_pill(&SERVER_URL.clone());
+                let url = SERVER_URL.clone();
+                if CLIENT_CONNECTED {
+                    push_pill_connected(&url);
+                } else {
+                    push_pill_waiting(&url);
+                }
             }
         },
+
+        // Called by the host's applicationWillTerminate delegate.
+        // Kills opencode serve so it doesn't linger after Chorograph exits.
+        "shutdown" => {
+            shutdown_serve();
+        }
 
         _ => {}
     }
@@ -136,11 +161,21 @@ pub fn handle_action(action_id: String, _payload: serde_json::Value) {
 // Startup helpers
 // ---------------------------------------------------------------------------
 
-/// Push the server-address pill to the host UI.
-fn push_server_pill(url: &str) {
+/// Push the pill in "waiting for client" state: URL only, default accent tint.
+fn push_pill_waiting(url: &str) {
     let ui = json!([{
         "type": "pill",
         "text": url
+    }]);
+    push_ui(&ui.to_string());
+}
+
+/// Push the pill in "client connected" state: green dot prefix, success tint.
+fn push_pill_connected(url: &str) {
+    let ui = json!([{
+        "type": "pill",
+        "text": format!("● {}", url),
+        "tint": "success"
     }]);
     push_ui(&ui.to_string());
 }
@@ -154,6 +189,29 @@ fn fail_init(msg: &str) {
         "tint": "error"
     }]);
     push_ui(&ui.to_string());
+}
+
+/// Kill the opencode serve child process. Called from the "shutdown" action.
+fn shutdown_serve() {
+    let handle = unsafe { SERVE_PROC_HANDLE };
+    if handle <= 0 {
+        return;
+    }
+    ffi_kill(handle);
+    unsafe {
+        SERVE_PROC_HANDLE = -1;
+    }
+    log!("[opencode-server] opencode serve killed (shutdown action)");
+}
+
+/// Direct call to the host_kill FFI — kills the child process by handle.
+fn ffi_kill(handle: i32) {
+    extern "C" {
+        fn host_kill(handle: i32) -> i32;
+    }
+    unsafe {
+        host_kill(handle);
+    }
 }
 
 /// Read stdout from `serve_child` until we see "listening on http://..." and
@@ -231,6 +289,10 @@ fn start_sidecar(port: u16) {
 
 /// Drain available SSE bytes, parse complete events, and emit AIEvents.
 fn sidecar_poll() {
+    unsafe {
+        POLL_TICK = POLL_TICK.wrapping_add(1);
+    }
+
     let sse_handle = unsafe { SSE_HANDLE };
     if sse_handle <= 0 {
         return;
@@ -312,6 +374,28 @@ fn process_sse_event(raw: &[u8]) {
     map_sse_event_to_ai_events(&v);
 }
 
+/// Emit a WRITE ToolCall for a path, deduplicating within WRITE_DEDUP_TICKS ticks.
+/// Returns true if the event was emitted, false if suppressed as a duplicate.
+fn emit_write(session: &str, path: &str) -> bool {
+    let tick = unsafe { POLL_TICK };
+    let dedup = unsafe { WRITE_DEDUP.as_mut() };
+    if let Some(map) = dedup {
+        if let Some(&last_tick) = map.get(path) {
+            if tick.wrapping_sub(last_tick) < WRITE_DEDUP_TICKS {
+                return false; // duplicate within dedup window — suppress
+            }
+        }
+        map.insert(path.to_string(), tick);
+    }
+    push_ai_event(
+        session,
+        &AIEvent::ToolCall {
+            name: format!("WRITE {}", path),
+        },
+    );
+    true
+}
+
 /// Map a parsed SSE event JSON value to one or more Chorograph AIEvents.
 ///
 /// SSE events are wrapped:
@@ -331,6 +415,21 @@ fn map_sse_event_to_ai_events(v: &Value) {
 
     match event_type {
         // ------------------------------------------------------------------
+        // Server / connection lifecycle
+        // ------------------------------------------------------------------
+        "server.connected" => {
+            // First event on SSE connect — a client is now observing the server.
+            // Update the pill to show a green "connected" indicator.
+            unsafe {
+                CLIENT_CONNECTED = true;
+                if !SERVER_URL.is_empty() {
+                    push_pill_connected(&SERVER_URL.clone());
+                }
+            }
+            log!("[opencode-server] client connected (server.connected)");
+        }
+
+        // ------------------------------------------------------------------
         // Tool call events
         // ------------------------------------------------------------------
         "message.part.updated" => {
@@ -346,31 +445,20 @@ fn map_sse_event_to_ai_events(v: &Value) {
                 let tool_name = part.get("tool").and_then(|t| t.as_str()).unwrap_or("tool");
                 let input = state.get("input").unwrap_or(&Value::Null);
 
-                match status {
-                    "running" => {
-                        push_ai_event(
-                            SESSION,
-                            &AIEvent::ToolCall {
-                                name: tool_name.to_string(),
-                            },
-                        );
-                    }
-                    "completed" => {
-                        match tool_name {
-                            "write" | "edit" => {
-                                let path = input
-                                    .get("filePath")
-                                    .or_else(|| input.get("path"))
-                                    .or_else(|| input.get("file_path"))
-                                    .and_then(|p| p.as_str())
-                                    .unwrap_or("unknown");
-                                push_ai_event(
-                                    SESSION,
-                                    &AIEvent::ToolCall {
-                                        name: format!("WRITE {}", path),
-                                    },
-                                );
-                                // Emit CrdtWrite for spatial canvas overlay.
+                // Only emit on "completed" — "running" has no useful input yet and
+                // would fire a generic spatial pulse before the path is known.
+                if status == "completed" {
+                    match tool_name {
+                        "write" | "edit" => {
+                            let path = input
+                                .get("filePath")
+                                .or_else(|| input.get("path"))
+                                .or_else(|| input.get("file_path"))
+                                .and_then(|p| p.as_str())
+                                .unwrap_or("unknown");
+                            // emit_write deduplicates against file.edited for the same path.
+                            if emit_write(SESSION, path) {
+                                // Also emit CrdtWrite for the spatial canvas overlay.
                                 match read_host_file(path) {
                                     Ok(content) => {
                                         push_ai_event(
@@ -391,58 +479,103 @@ fn map_sse_event_to_ai_events(v: &Value) {
                                     }
                                 }
                             }
-                            "read" => {
-                                let path = input
-                                    .get("filePath")
-                                    .or_else(|| input.get("file_path"))
-                                    .or_else(|| input.get("path"))
-                                    .and_then(|p| p.as_str())
-                                    .unwrap_or("unknown");
-                                push_ai_event(
-                                    SESSION,
-                                    &AIEvent::ToolCall {
-                                        name: format!("READ {}", path),
-                                    },
-                                );
-                            }
-                            "bash" | "glob" | "grep" => {
-                                let title = state
-                                    .get("title")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or_else(|| {
-                                        input
-                                            .get("command")
-                                            .or_else(|| input.get("pattern"))
-                                            .or_else(|| input.get("query"))
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                    });
-                                push_ai_event(
-                                    SESSION,
-                                    &AIEvent::ToolCall {
-                                        name: format!("{} {}", tool_name, title),
-                                    },
-                                );
-                            }
-                            other => {
-                                let title =
-                                    state.get("title").and_then(|t| t.as_str()).unwrap_or(other);
-                                push_ai_event(
-                                    SESSION,
-                                    &AIEvent::ToolCall {
-                                        name: title.to_string(),
-                                    },
-                                );
-                            }
+                        }
+                        "read" => {
+                            let path = input
+                                .get("filePath")
+                                .or_else(|| input.get("file_path"))
+                                .or_else(|| input.get("path"))
+                                .and_then(|p| p.as_str())
+                                .unwrap_or("unknown");
+                            push_ai_event(
+                                SESSION,
+                                &AIEvent::ToolCall {
+                                    name: format!("READ {}", path),
+                                },
+                            );
+                        }
+                        "bash" => {
+                            let title = state
+                                .get("title")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or_else(|| {
+                                    input
+                                        .get("command")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                });
+                            push_ai_event(
+                                SESSION,
+                                &AIEvent::ToolCall {
+                                    name: format!("BASH {}", title),
+                                },
+                            );
+                        }
+                        "glob" => {
+                            let title = state
+                                .get("title")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or_else(|| {
+                                    input
+                                        .get("pattern")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                });
+                            push_ai_event(
+                                SESSION,
+                                &AIEvent::ToolCall {
+                                    name: format!("GLOB {}", title),
+                                },
+                            );
+                        }
+                        "grep" => {
+                            let title = state
+                                .get("title")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or_else(|| {
+                                    input
+                                        .get("pattern")
+                                        .or_else(|| input.get("query"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                });
+                            push_ai_event(
+                                SESSION,
+                                &AIEvent::ToolCall {
+                                    name: format!("GREP {}", title),
+                                },
+                            );
+                        }
+                        other => {
+                            let title =
+                                state.get("title").and_then(|t| t.as_str()).unwrap_or(other);
+                            push_ai_event(
+                                SESSION,
+                                &AIEvent::ToolCall {
+                                    name: title.to_string(),
+                                },
+                            );
                         }
                     }
-                    _ => {}
                 }
             }
         }
 
         // ------------------------------------------------------------------
-        // Session lifecycle events
+        // Direct file-edit signal (opencode emits this for every file write)
+        // ------------------------------------------------------------------
+        "file.edited" => {
+            let path = props
+                .get("file")
+                .and_then(|f| f.as_str())
+                .unwrap_or("unknown");
+            // emit_write deduplicates against message.part.updated (write completed)
+            // for the same path within ~500 ms.
+            emit_write(SESSION, path);
+        }
+
+        // ------------------------------------------------------------------
+        // Session lifecycle
         // ------------------------------------------------------------------
         "session.status" => {
             let status_type = props
@@ -473,6 +606,72 @@ fn map_sse_event_to_ai_events(v: &Value) {
                     );
                 }
                 _ => {}
+            }
+        }
+
+        // Dedicated idle signal — belt-and-suspenders alongside session.status idle.
+        "session.idle" => {
+            push_ai_event(
+                SESSION,
+                &AIEvent::TurnCompleted {
+                    session_id: SESSION.to_string(),
+                },
+            );
+        }
+
+        // Dedicated error signal.
+        "session.error" => {
+            let msg = props
+                .get("error")
+                .and_then(|e| e.get("data"))
+                .and_then(|d| d.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("opencode session error");
+            push_ai_event(
+                SESSION,
+                &AIEvent::Error {
+                    message: msg.to_string(),
+                },
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // Permission request — AI is waiting for user approval.
+        // ------------------------------------------------------------------
+        "permission.updated" => {
+            let title = props
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or("permission required");
+            push_ai_event(
+                SESSION,
+                &AIEvent::ToolCall {
+                    name: format!("PERMISSION {}", title),
+                },
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // Todo list updated — show a compact summary in the activity log.
+        // ------------------------------------------------------------------
+        "todo.updated" => {
+            if let Some(list) = props.get("todos").and_then(|t| t.as_array()) {
+                let total = list.len();
+                let done = list
+                    .iter()
+                    .filter(|t| {
+                        t.get("status")
+                            .and_then(|s| s.as_str())
+                            .map(|s| s == "completed")
+                            .unwrap_or(false)
+                    })
+                    .count();
+                push_ai_event(
+                    SESSION,
+                    &AIEvent::ToolCall {
+                        name: format!("TODO {}/{} tasks", done, total),
+                    },
+                );
             }
         }
 
