@@ -411,6 +411,10 @@ fn map_sse_event_to_ai_events(v: &Value) {
     };
     let props = payload.get("properties").unwrap_or(&Value::Null);
 
+    // The workspace root for this event — used to relativise file paths in
+    // activity log rows. Changes when the user opens a different project (⌘O).
+    let dir = v.get("directory").and_then(|d| d.as_str()).unwrap_or("");
+
     const SESSION: &str = "opencode";
 
     match event_type {
@@ -457,7 +461,7 @@ fn map_sse_event_to_ai_events(v: &Value) {
                                 .and_then(|p| p.as_str())
                                 .unwrap_or("unknown");
                             // emit_write deduplicates against file.edited for the same path.
-                            if emit_write(SESSION, path) {
+                            if emit_write(SESSION, rel(dir, path)) {
                                 // Also emit CrdtWrite for the spatial canvas overlay.
                                 match read_host_file(path) {
                                     Ok(content) => {
@@ -490,20 +494,18 @@ fn map_sse_event_to_ai_events(v: &Value) {
                             push_ai_event(
                                 SESSION,
                                 &AIEvent::ToolCall {
-                                    name: format!("READ {}", path),
+                                    name: format!("READ {}", rel(dir, path)),
                                 },
                             );
                         }
                         "bash" => {
-                            let title = state
-                                .get("title")
-                                .and_then(|t| t.as_str())
-                                .unwrap_or_else(|| {
-                                    input
-                                        .get("command")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                });
+                            let title =
+                                state
+                                    .get("title")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or_else(|| {
+                                        input.get("command").and_then(|v| v.as_str()).unwrap_or("")
+                                    });
                             push_ai_event(
                                 SESSION,
                                 &AIEvent::ToolCall {
@@ -512,15 +514,13 @@ fn map_sse_event_to_ai_events(v: &Value) {
                             );
                         }
                         "glob" => {
-                            let title = state
-                                .get("title")
-                                .and_then(|t| t.as_str())
-                                .unwrap_or_else(|| {
-                                    input
-                                        .get("pattern")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                });
+                            let title =
+                                state
+                                    .get("title")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or_else(|| {
+                                        input.get("pattern").and_then(|v| v.as_str()).unwrap_or("")
+                                    });
                             push_ai_event(
                                 SESSION,
                                 &AIEvent::ToolCall {
@@ -529,16 +529,17 @@ fn map_sse_event_to_ai_events(v: &Value) {
                             );
                         }
                         "grep" => {
-                            let title = state
-                                .get("title")
-                                .and_then(|t| t.as_str())
-                                .unwrap_or_else(|| {
-                                    input
-                                        .get("pattern")
-                                        .or_else(|| input.get("query"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                });
+                            let title =
+                                state
+                                    .get("title")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or_else(|| {
+                                        input
+                                            .get("pattern")
+                                            .or_else(|| input.get("query"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                    });
                             push_ai_event(
                                 SESSION,
                                 &AIEvent::ToolCall {
@@ -571,7 +572,7 @@ fn map_sse_event_to_ai_events(v: &Value) {
                 .unwrap_or("unknown");
             // emit_write deduplicates against message.part.updated (write completed)
             // for the same path within ~500 ms.
-            emit_write(SESSION, path);
+            emit_write(SESSION, rel(dir, path));
         }
 
         // ------------------------------------------------------------------
@@ -682,6 +683,19 @@ fn map_sse_event_to_ai_events(v: &Value) {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Strip `base + "/"` prefix from `abs`, returning the remainder.
+/// Falls back to `abs` unchanged if it doesn't start with base, or base is empty.
+fn rel<'a>(base: &str, abs: &'a str) -> &'a str {
+    if base.is_empty() {
+        return abs;
+    }
+    let sep = if base.ends_with('/') { "" } else { "/" };
+    // Build prefix on the stack using a small fixed buffer where possible,
+    // otherwise fall back to a heap String just for the comparison.
+    let prefix = format!("{}{}", base, sep);
+    abs.strip_prefix(prefix.as_str()).unwrap_or(abs)
+}
 
 fn push_ai_event(session_id: &str, event: &AIEvent) {
     chorograph_plugin_sdk_rust::ui::push_ai_event(session_id, event);
