@@ -1,0 +1,1 @@
+/Users/aavu/repositories/github.com/chorograph/chorograph-opencode-server-plugin-rust/target/wasm32-unknown-unknown/release/chorograph_opencode_server_plugin_rust.wasm: /Users/aavu/repositories/github.com/chorograph/chorograph-opencode-server-plugin-rust/src/lib.rs
