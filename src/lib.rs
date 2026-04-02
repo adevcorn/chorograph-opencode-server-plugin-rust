@@ -79,8 +79,13 @@ pub fn init() {
 pub fn handle_action(action_id: String, _payload: serde_json::Value) {
     match action_id.as_str() {
         "sidecar_poll" => {
-            // Nothing to poll — the server runs silently.
-            // Could add liveness check here in the future.
+            // Re-assert the pill on every poll tick so the host always has the
+            // latest uiJson even if it was read before the server was ready.
+            unsafe {
+                if !SERVER_URL.is_empty() {
+                    push_server_pill(&SERVER_URL.clone());
+                }
+            }
         }
         _ => {}
     }
