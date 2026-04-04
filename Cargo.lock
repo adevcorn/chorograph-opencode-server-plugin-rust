@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "chorograph-opencode-server-plugin-rust"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chorograph-plugin-sdk-rust",
  "serde",
@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "chorograph-plugin-macros"
 version = "0.1.0"
-source = "git+https://github.com/adevcorn/chorograph-plugin-sdk-rust.git?tag=v0.2.2#ddd2283af689c4b4c3aaeeebfc410dbcec5705fa"
+source = "git+https://github.com/adevcorn/chorograph-plugin-sdk-rust.git?tag=v0.2.3#646ddf4f7f21dd2258b0dac81df44ba492ed4ce3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -23,8 +23,8 @@ dependencies = [
 
 [[package]]
 name = "chorograph-plugin-sdk-rust"
-version = "0.2.0"
-source = "git+https://github.com/adevcorn/chorograph-plugin-sdk-rust.git?tag=v0.2.2#ddd2283af689c4b4c3aaeeebfc410dbcec5705fa"
+version = "0.2.3"
+source = "git+https://github.com/adevcorn/chorograph-plugin-sdk-rust.git?tag=v0.2.3#646ddf4f7f21dd2258b0dac81df44ba492ed4ce3"
 dependencies = [
  "chorograph-plugin-macros",
  "serde",
